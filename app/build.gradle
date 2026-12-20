@@ -2,7 +2,7 @@ plugins { id 'com.android.application' }
 android {
  namespace 'com.lan2027.chat'
  compileSdk 35
- defaultConfig { applicationId 'com.lan2027.chat'; minSdk 26; targetSdk 28; versionCode 1; versionName '0.1.0' }
+ defaultConfig { applicationId 'com.lan2027.chat'; minSdk 26; targetSdk 28; versionCode 26; versionName '2027.26' }
  flavorDimensions 'role'
  productFlavors {
   admin { dimension 'role'; applicationIdSuffix '.admin'; resValue 'string','app_name','LAN Chat Admin' }
@@ -14,4 +14,6 @@ android {
 // AndroidX Core: upstream https://github.com/androidx/androidx (Apache-2.0).
 dependencies {
  implementation 'androidx.core:core:1.13.1'
+ implementation 'androidx.drawerlayout:drawerlayout:1.2.0'
 }
+
