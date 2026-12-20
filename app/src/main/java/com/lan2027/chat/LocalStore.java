@@ -3,71 +3,113 @@ package com.lan2027.chat;
 import android.content.Context;
 import android.content.ContentValues;
 import android.database.Cursor;
+import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.util.AtomicFile;
+import android.util.Base64;
+import java.io.*;
 import java.security.KeyStore;
-import java.util.ArrayList;
-import java.util.List;
+import java.security.MessageDigest;
+import java.util.*;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.SecretKey;
+import javax.crypto.*;
 
-/** Private app database. Every message and device description is AES-GCM encrypted. */
+/** App-private archive. The admin database contains only received operational updates. */
 public final class LocalStore extends SQLiteOpenHelper {
- private static final String ALIAS="LANChat2027LocalDbKey";
- public LocalStore(Context ctx){super(ctx,"lanchat_private.db",null,1);}
+ private static final String ALIAS="LANChat2027LocalDbKey", INDEX_ALIAS="LANChat2027ThreadIndex";
+ private static final char SEP=31;
+ private final Context app;
+ private final File cha,ad;
+ private SQLiteDatabase adminDb;
+ private SecretKey encryptionKey,indexKey;
+ private boolean initialized=false;
+ private static String databasePath(Context ctx){File d=new File(ctx.getFilesDir(),"cha");d.mkdirs();return new File(d,"chat.db").getAbsolutePath();}
+ public LocalStore(Context ctx){super(ctx,databasePath(ctx),null,1);app=ctx.getApplicationContext();cha=new File(app.getFilesDir(),"cha");ad=new File(app.getFilesDir(),"ad");}
  @Override public void onCreate(SQLiteDatabase db){
-  db.execSQL("CREATE TABLE messages (_id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, data BLOB NOT NULL)");
-  db.execSQL("CREATE TABLE devices (device_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, data BLOB NOT NULL)");
+  db.execSQL("CREATE TABLE messages (_id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, thread_key TEXT NOT NULL, data BLOB NOT NULL)");
+  db.execSQL("CREATE INDEX messages_thread ON messages(thread_key,_id)");
+  db.execSQL("CREATE TABLE conversations (thread_key TEXT PRIMARY KEY, data BLOB NOT NULL)");
+  db.execSQL("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)");
  }
  @Override public void onUpgrade(SQLiteDatabase db,int oldV,int newV){}
  private synchronized SecretKey key() throws Exception {
-  KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);
-  if(!store.containsAlias(ALIAS)){
-   KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
-   gen.init(new KeyGenParameterSpec.Builder(ALIAS,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
-   gen.generateKey();
+  if(encryptionKey!=null)return encryptionKey;
+  KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);
+  if(!ks.containsAlias(ALIAS)){KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");gen.init(new KeyGenParameterSpec.Builder(ALIAS,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());gen.generateKey();}
+  return encryptionKey=(SecretKey)ks.getKey(ALIAS,null);
+ }
+ private synchronized String threadKey(String scope)throws Exception{
+  if(indexKey==null){KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);if(!ks.containsAlias(INDEX_ALIAS)){KeyGenerator generator=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256,"AndroidKeyStore");generator.init(new KeyGenParameterSpec.Builder(INDEX_ALIAS,KeyProperties.PURPOSE_SIGN|KeyProperties.PURPOSE_VERIFY).setDigests(KeyProperties.DIGEST_SHA256).build());generator.generateKey();}indexKey=(SecretKey)ks.getKey(INDEX_ALIAS,null);}
+  Mac mac=Mac.getInstance("HmacSHA256");mac.init(indexKey);return Base64.encodeToString(mac.doFinal(scope.getBytes(StandardCharsets.UTF_8)),Base64.NO_WRAP|Base64.URL_SAFE);
+ }
+ private byte[] sealBytes(byte[] data)throws Exception{Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key());byte[] iv=cipher.getIV(),payload=cipher.doFinal(data);return ByteBuffer.allocate(1+iv.length+payload.length).put((byte)iv.length).put(iv).put(payload).array();}
+ private byte[] openBytes(byte[] data)throws Exception{ByteBuffer buf=ByteBuffer.wrap(data);int n=buf.get()&255;if(n!=12||buf.remaining()<=n)throw new IOException("Invalid archive record");byte[] iv=new byte[n];buf.get(iv);byte[] payload=new byte[buf.remaining()];buf.get(payload);Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),new javax.crypto.spec.GCMParameterSpec(128,iv));return cipher.doFinal(payload);}
+ private byte[] seal(String text)throws Exception{return sealBytes(text.getBytes(StandardCharsets.UTF_8));}
+ private String open(byte[] data)throws Exception{return new String(openBytes(data),StandardCharsets.UTF_8);}
+ private void atomic(File file,byte[] bytes)throws IOException{File parent=file.getParentFile();if(parent!=null&&!parent.isDirectory()&&!parent.mkdirs())throw new IOException("Storage unavailable");AtomicFile f=new AtomicFile(file);FileOutputStream out=f.startWrite();try{out.write(bytes);f.finishWrite(out);}catch(IOException ex){f.failWrite(out);throw ex;}}
+ private File folder(String name){File f=new File(cha,name);f.mkdirs();return f;}
+ private SQLiteDatabase adDb(){
+  if(adminDb==null||!adminDb.isOpen()){ad.mkdirs();adminDb=SQLiteDatabase.openOrCreateDatabase(new File(ad,"updates.db"),null);adminDb.execSQL("CREATE TABLE IF NOT EXISTS devices (device_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, data BLOB NOT NULL)");adminDb.execSQL("CREATE TABLE IF NOT EXISTS summaries (member TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, data BLOB NOT NULL)");}
+  return adminDb;
+ }
+ /** Preserve old encrypted database until import has committed. Import is transactional and idempotent. */
+ public synchronized void initialize()throws Exception{
+  if(initialized)return;
+  for(String name:new String[]{"profiles","images","voice","videos","sounds","icons"})folder(name);
+  ad.mkdirs();new File(app.getFilesDir(),"uap").mkdirs();key();if(!new File(new File(app.getFilesDir(),"uap"),"rooms.enc").exists())saveUpdates("{\"rooms\":[\"عام\"],\"icons\":{}}");SQLiteDatabase db=getWritableDatabase();adDb();
+  if(DatabaseUtils.longForQuery(db,"SELECT COUNT(*) FROM meta WHERE k='legacy_imported'",null)==0){
+   File legacy=app.getDatabasePath("lanchat_private.db");db.beginTransaction();
+   try{
+    if(legacy.exists()&&!legacy.equals(new File(databasePath(app))))try(SQLiteDatabase old=SQLiteDatabase.openDatabase(legacy.getAbsolutePath(),null,SQLiteDatabase.OPEN_READONLY)){
+     try(Cursor c=old.rawQuery("SELECT at,data FROM messages ORDER BY _id",null)){while(c.moveToNext()){String event;try{event=open(c.getBlob(1));}catch(Exception damaged){event="تعذر استعادة سجل قديم؛ الأصل محفوظ";}try{persist(db,event,c.getLong(0));}catch(IllegalArgumentException damaged){persist(db,scope(event)+SEP+"تعذر قراءة وسائط سجل قديم؛ الأصل محفوظ",c.getLong(0));}}}
+     try(Cursor c=old.rawQuery("SELECT device_id,updated_at,data FROM devices",null)){while(c.moveToNext()){ContentValues v=new ContentValues();v.put("device_id",c.getString(0));v.put("updated_at",c.getLong(1));v.put("data",c.getBlob(2));adDb().insertWithOnConflict("devices",null,v,SQLiteDatabase.CONFLICT_IGNORE);}}
+    }
+    db.execSQL("INSERT INTO meta(k,v) VALUES ('legacy_imported','1')");db.setTransactionSuccessful();
+   }finally{db.endTransaction();}
   }
-  return (SecretKey)store.getKey(ALIAS,null);
+  File oldAvatar=new File(app.getFilesDir(),"avatar.png"),newAvatar=new File(folder("profiles"),"avatar.enc");
+  if(oldAvatar.exists()&&!newAvatar.exists()){byte[] original=java.nio.file.Files.readAllBytes(oldAvatar.toPath());atomic(newAvatar,sealBytes(original));if(Arrays.equals(original,openBytes(java.nio.file.Files.readAllBytes(newAvatar.toPath()))))oldAvatar.delete();}
+  installAssets();initialized=true;
  }
- private byte[] seal(String text) throws Exception{
-  Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key());
-  byte[] iv=cipher.getIV(),payload=cipher.doFinal(text.getBytes(StandardCharsets.UTF_8));
-  return ByteBuffer.allocate(1+iv.length+payload.length).put((byte)iv.length).put(iv).put(payload).array();
+ private static String scope(String event){int i=event.indexOf(SEP);return i<0?"r:عام":event.substring(0,i);}
+ private static String body(String event){int i=event.indexOf(SEP);return i<0?event:event.substring(i+1);}
+ private static String kind(String body){if(body.startsWith("@image:"))return "images";if(body.startsWith("@voice:"))return "voice";if(body.startsWith("@video:"))return "videos";return null;}
+ private static String sha(byte[] bytes)throws Exception{StringBuilder hex=new StringBuilder();for(byte b:MessageDigest.getInstance("SHA-256").digest(bytes))hex.append(String.format(Locale.ROOT,"%02x",b&255));return hex.toString();}
+ private void persist(SQLiteDatabase db,String event,long at)throws Exception{
+  String thread=scope(event),text=body(event),type=kind(text),key=threadKey(thread);
+  if(type!=null){byte[] media=Base64.decode(text.substring(7),Base64.NO_WRAP);if(media.length>260000)throw new IOException("Media too large");String ref=sha(media);File f=new File(folder(type),ref+".enc");if(!f.exists())atomic(f,sealBytes(media));text="@archive:"+type+":"+ref;}
+  ContentValues convo=new ContentValues();convo.put("thread_key",key);convo.put("data",seal(thread));db.insertWithOnConflict("conversations",null,convo,SQLiteDatabase.CONFLICT_IGNORE);
+  ContentValues values=new ContentValues();values.put("at",at);values.put("thread_key",key);values.put("data",seal(text));db.insertOrThrow("messages",null,values);
  }
- private String open(byte[] data) throws Exception{
-  ByteBuffer buf=ByteBuffer.wrap(data);int n=buf.get()&255;if(n!=12||buf.remaining()<=n)return "";
-  byte[] iv=new byte[n];buf.get(iv);byte[] payload=new byte[buf.remaining()];buf.get(payload);
-  Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),new javax.crypto.spec.GCMParameterSpec(128,iv));
-  return new String(cipher.doFinal(payload),StandardCharsets.UTF_8);
+ public synchronized boolean addMessage(String event){try{initialize();SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{persist(db,event,System.currentTimeMillis());db.setTransactionSuccessful();}finally{db.endTransaction();}return true;}catch(Exception ex){android.util.Log.e("LANChat","Save message failed",ex);return false;}}
+ private String hydrate(String text)throws Exception{
+  if(!text.startsWith("@archive:"))return text;String[] p=text.split(":",3);if(p.length!=3||!p[2].matches("[0-9a-f]{64}"))throw new IOException("Invalid media reference");String tag=p[1].equals("images")?"@image:":p[1].equals("voice")?"@voice:":p[1].equals("videos")?"@video:":null;if(tag==null)throw new IOException("Unknown media type");File f=new File(folder(p[1]),p[2]+".enc");return tag+Base64.encodeToString(openBytes(java.nio.file.Files.readAllBytes(f.toPath())),Base64.NO_WRAP);
  }
- public synchronized void addMessage(String text){
-  try{
-   ContentValues values=new ContentValues();values.put("at",System.currentTimeMillis());values.put("data",seal(text));
-   getWritableDatabase().insertOrThrow("messages",null,values);
-   getWritableDatabase().execSQL("DELETE FROM messages WHERE _id NOT IN (SELECT _id FROM messages ORDER BY _id DESC LIMIT 2000)");
-  }catch(Exception ex){android.util.Log.e("LANChat","Save message failed",ex);}
+ public static final class Entry{public final long id;public final String text;Entry(long id,String text){this.id=id;this.text=text;}}
+ public synchronized List<Entry> conversation(String scope,long before,int limit)throws Exception{
+  initialize();List<Entry> result=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT _id,data FROM messages WHERE thread_key=? AND _id<? ORDER BY _id DESC LIMIT ?",new String[]{threadKey(scope),String.valueOf(before),String.valueOf(Math.min(50,limit))})){while(c.moveToNext()){String content;try{content=hydrate(open(c.getBlob(1)));}catch(Exception ex){content="تعذر قراءة العنصر المحفوظ";}result.add(new Entry(c.getLong(0),content));}}Collections.reverse(result);return result;
  }
- public synchronized List<String> recentMessages(int count){
-  List<String> result=new ArrayList<>();
-  try(Cursor c=getReadableDatabase().rawQuery("SELECT data FROM (SELECT _id,data FROM messages ORDER BY _id DESC LIMIT ?) ORDER BY _id ASC",new String[]{String.valueOf(count)})){
-   while(c.moveToNext())try{result.add(open(c.getBlob(0)));}catch(Exception ignored){}
-  }catch(Exception ex){android.util.Log.e("LANChat","Read history failed",ex);}
-  return result;
- }
- public synchronized void putDevice(String id,String description){
-  try{ContentValues values=new ContentValues();values.put("device_id",id);values.put("updated_at",System.currentTimeMillis());values.put("data",seal(description));getWritableDatabase().insertWithOnConflict("devices",null,values,SQLiteDatabase.CONFLICT_REPLACE);}
-  catch(Exception ex){android.util.Log.e("LANChat","Save device failed",ex);}
- }
- public synchronized List<String> knownDevices(){
-  List<String> values=new ArrayList<>();
-  try(Cursor c=getReadableDatabase().rawQuery("SELECT device_id,updated_at,data FROM devices ORDER BY updated_at DESC LIMIT 400",null)){
-   while(c.moveToNext())try{values.add(c.getString(0)+" • "+open(c.getBlob(2))+" • "+new java.util.Date(c.getLong(1)));}catch(Exception ignored){}
-  }catch(Exception ex){android.util.Log.e("LANChat","Read devices failed",ex);}
-  return values;
+ public synchronized List<String> conversations()throws Exception{initialize();List<String> list=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT data FROM conversations",null)){while(c.moveToNext())list.add(open(c.getBlob(0)));}return list;}
+ public synchronized String summary()throws Exception{initialize();long count=DatabaseUtils.longForQuery(getReadableDatabase(),"SELECT COUNT(*) FROM messages",null);long threads=DatabaseUtils.longForQuery(getReadableDatabase(),"SELECT COUNT(*) FROM conversations",null);return "الإصدار 27 • أرشيف محلي نشط • المحادثات "+threads+" • الرسائل "+count;}
+ public synchronized void putDevice(String id,String description){try{ContentValues v=new ContentValues();v.put("device_id",id);v.put("updated_at",System.currentTimeMillis());v.put("data",seal(description));adDb().insertWithOnConflict("devices",null,v,SQLiteDatabase.CONFLICT_REPLACE);}catch(Exception ex){android.util.Log.e("LANChat","Save device failed",ex);}}
+ public synchronized List<String> knownDevices(){List<String> values=new ArrayList<>();try(Cursor c=adDb().rawQuery("SELECT device_id,updated_at,data FROM devices ORDER BY updated_at DESC LIMIT 400",null)){while(c.moveToNext())try{values.add(c.getString(0)+" • "+open(c.getBlob(2))+" • "+new Date(c.getLong(1)));}catch(Exception ignored){}}catch(Exception ex){android.util.Log.e("LANChat","Read devices failed",ex);}return values;}
+ public synchronized void putSummary(String member,String summary){try{ContentValues v=new ContentValues();v.put("member",member);v.put("updated_at",System.currentTimeMillis());v.put("data",seal(summary));adDb().insertWithOnConflict("summaries",null,v,SQLiteDatabase.CONFLICT_REPLACE);}catch(Exception ex){android.util.Log.e("LANChat","Save summary failed",ex);}}
+ public synchronized String getSummary(String member){try(Cursor c=adDb().rawQuery("SELECT updated_at,data FROM summaries WHERE member=?",new String[]{member})){if(c.moveToFirst())return open(c.getBlob(1))+"\nآخر مزامنة: "+new Date(c.getLong(0));}catch(Exception ignored){}return "لا يوجد ملخص مشارك"; }
+ public synchronized void clearSummary(String member){try{adDb().delete("summaries","member=?",new String[]{member});}catch(Exception ignored){}}
+ public synchronized void saveProfile(String name,String symbol,String id){try{org.json.JSONObject json=new org.json.JSONObject();json.put("name",name);json.put("avatar",symbol);json.put("id",id);atomic(new File(folder("profiles"),"profile.enc"),seal(json.toString()));}catch(Exception ex){android.util.Log.e("LANChat","Save profile failed",ex);}}
+ public synchronized void saveAvatar(byte[] bytes)throws Exception{initialize();atomic(new File(folder("profiles"),"avatar.enc"),sealBytes(bytes));}
+ public synchronized byte[] avatar(){try{initialize();File f=new File(folder("profiles"),"avatar.enc");return f.exists()?openBytes(java.nio.file.Files.readAllBytes(f.toPath())):null;}catch(Exception e){return null;}}
+ public synchronized void saveRoomIcons(Map<String,String> icons){try{atomic(new File(folder("icons"),"rooms.enc"),seal(new org.json.JSONObject(icons).toString()));}catch(Exception ignored){}}
+ public synchronized void saveUpdates(String json)throws Exception{File f=new File(new File(app.getFilesDir(),"uap"),"rooms.enc");atomic(f,seal(json));}
+ public synchronized String loadUpdates(){try{File f=new File(new File(app.getFilesDir(),"uap"),"rooms.enc");return f.exists()?open(java.nio.file.Files.readAllBytes(f.toPath())):"";}catch(Exception e){return "";}}
+ @Override public synchronized void close(){if(adminDb!=null){adminDb.close();adminDb=null;}super.close();initialized=false;}
+ public File sound(boolean sent){return new File(folder("sounds"),sent?"sent.wav":"received.wav");}
+ private void installAssets()throws Exception{
+  for(boolean sent:new boolean[]{true,false}){File f=sound(sent);if(!f.exists()){int rate=16000,n=sent?1600:2880;ByteBuffer out=ByteBuffer.allocate(44+n*2).order(java.nio.ByteOrder.LITTLE_ENDIAN);out.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36+n*2).put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16).putShort((short)1).putShort((short)1).putInt(rate).putInt(rate*2).putShort((short)2).putShort((short)16).put("data".getBytes(StandardCharsets.US_ASCII)).putInt(n*2);for(int i=0;i<n;i++){double envelope=Math.min(1,i/100.0)*Math.max(0,1-i/(double)n);out.putShort((short)(6500*envelope*Math.sin(2*Math.PI*(sent?740:520)*i/rate)));}atomic(f,out.array());}}
+  File icon=new File(folder("icons"),"chat.png");if(!icon.exists()){android.graphics.Bitmap b=android.graphics.Bitmap.createBitmap(96,96,android.graphics.Bitmap.Config.ARGB_8888);android.graphics.Canvas c=new android.graphics.Canvas(b);android.graphics.Paint p=new android.graphics.Paint(3);p.setColor(0xff167e77);c.drawCircle(48,48,46,p);p.setColor(0xffffffff);c.drawRoundRect(22,25,74,63,12,12,p);android.graphics.Path path=new android.graphics.Path();path.moveTo(31,58);path.lineTo(31,74);path.lineTo(47,58);path.close();c.drawPath(path,p);ByteArrayOutputStream bytes=new ByteArrayOutputStream();b.compress(android.graphics.Bitmap.CompressFormat.PNG,100,bytes);atomic(icon,bytes.toByteArray());b.recycle();}
  }
 }
