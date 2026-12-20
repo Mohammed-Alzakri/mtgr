@@ -61,6 +61,10 @@ public final class LocalStore extends SQLiteOpenHelper {
   if(initialized)return;
   for(String name:new String[]{"profiles","images","voice","videos","sounds","icons"})folder(name);
   ad.mkdirs();new File(app.getFilesDir(),"uap").mkdirs();key();if(!new File(new File(app.getFilesDir(),"uap"),"rooms.enc").exists())saveUpdates("{\"rooms\":[\"عام\"],\"icons\":{}}");SQLiteDatabase db=getWritableDatabase();adDb();
+  db.execSQL("CREATE TABLE IF NOT EXISTS delivery (mid TEXT PRIMARY KEY, local_id INTEGER UNIQUE NOT NULL, outgoing INTEGER NOT NULL, status INTEGER NOT NULL, packet BLOB)");
+  db.execSQL("CREATE TABLE IF NOT EXISTS routes (mid TEXT PRIMARY KEY, origin TEXT NOT NULL, data BLOB NOT NULL)");
+  db.execSQL("CREATE INDEX IF NOT EXISTS route_origin ON routes(origin)");
+  db.execSQL("CREATE TABLE IF NOT EXISTS route_pending (recipient TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(recipient,mid))");
   if(DatabaseUtils.longForQuery(db,"SELECT COUNT(*) FROM meta WHERE k='legacy_imported'",null)==0){
    File legacy=app.getDatabasePath("lanchat_private.db");db.beginTransaction();
    try{
@@ -79,19 +83,40 @@ public final class LocalStore extends SQLiteOpenHelper {
  private static String body(String event){int i=event.indexOf(SEP);return i<0?event:event.substring(i+1);}
  private static String kind(String body){if(body.startsWith("@image:"))return "images";if(body.startsWith("@voice:"))return "voice";if(body.startsWith("@video:"))return "videos";return null;}
  private static String sha(byte[] bytes)throws Exception{StringBuilder hex=new StringBuilder();for(byte b:MessageDigest.getInstance("SHA-256").digest(bytes))hex.append(String.format(Locale.ROOT,"%02x",b&255));return hex.toString();}
- private void persist(SQLiteDatabase db,String event,long at)throws Exception{
+ private long persist(SQLiteDatabase db,String event,long at)throws Exception{
   String thread=scope(event),text=body(event),type=kind(text),key=threadKey(thread);
   if(type!=null){byte[] media=Base64.decode(text.substring(7),Base64.NO_WRAP);if(media.length>260000)throw new IOException("Media too large");String ref=sha(media);File f=new File(folder(type),ref+".enc");if(!f.exists())atomic(f,sealBytes(media));text="@archive:"+type+":"+ref;}
   ContentValues convo=new ContentValues();convo.put("thread_key",key);convo.put("data",seal(thread));db.insertWithOnConflict("conversations",null,convo,SQLiteDatabase.CONFLICT_IGNORE);
-  ContentValues values=new ContentValues();values.put("at",at);values.put("thread_key",key);values.put("data",seal(text));db.insertOrThrow("messages",null,values);
+  ContentValues values=new ContentValues();values.put("at",at);values.put("thread_key",key);values.put("data",seal(text));return db.insertOrThrow("messages",null,values);
  }
  public synchronized boolean addMessage(String event){try{initialize();SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{persist(db,event,System.currentTimeMillis());db.setTransactionSuccessful();}finally{db.endTransaction();}return true;}catch(Exception ex){android.util.Log.e("LANChat","Save message failed",ex);return false;}}
  private String hydrate(String text)throws Exception{
   if(!text.startsWith("@archive:"))return text;String[] p=text.split(":",3);if(p.length!=3||!p[2].matches("[0-9a-f]{64}"))throw new IOException("Invalid media reference");String tag=p[1].equals("images")?"@image:":p[1].equals("voice")?"@voice:":p[1].equals("videos")?"@video:":null;if(tag==null)throw new IOException("Unknown media type");File f=new File(folder(p[1]),p[2]+".enc");return tag+Base64.encodeToString(openBytes(java.nio.file.Files.readAllBytes(f.toPath())),Base64.NO_WRAP);
  }
- public static final class Entry{public final long id;public final String text;Entry(long id,String text){this.id=id;this.text=text;}}
+ public static final class Entry{public final long id;public final String text,mid;public final boolean outgoing;public final int status;Entry(long id,String text,String mid,boolean outgoing,int status){this.id=id;this.text=text;this.mid=mid;this.outgoing=outgoing;this.status=status;}}
+ /** A new message and its receipt are committed together, including the retry packet. */
+ public synchronized int track(String event,String mid,boolean outgoing,String packet)throws Exception{
+  initialize();SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
+  try{try(Cursor c=db.rawQuery("SELECT outgoing,status FROM delivery WHERE mid=?",new String[]{mid})){if(c.moveToFirst()){if((c.getInt(0)!=0)!=outgoing)throw new IOException("Message ID collision");return c.getInt(1);}}
+   long local=persist(db,event,System.currentTimeMillis());ContentValues v=new ContentValues();v.put("mid",mid);v.put("local_id",local);v.put("outgoing",outgoing?1:0);v.put("status",outgoing?0:2);if(outgoing)v.put("packet",seal(packet));db.insertOrThrow("delivery",null,v);db.setTransactionSuccessful();return -1;
+  }finally{db.endTransaction();}
+ }
+ public synchronized int receipt(String mid,boolean outgoing,int next)throws Exception{
+  initialize();SQLiteDatabase db=getWritableDatabase();String[] args={mid,outgoing?"1":"0"};int old;try(Cursor c=db.rawQuery("SELECT status FROM delivery WHERE mid=? AND outgoing=?",args)){if(!c.moveToFirst())return -1;old=c.getInt(0);}
+  if(old==4||next<=old)return old;ContentValues v=new ContentValues();v.put("status",next);if(next>=2)v.putNull("packet");db.update("delivery",v,"mid=? AND outgoing=?",args);return next;
+ }
+ public synchronized List<String> retryPackets()throws Exception{initialize();List<String> out=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT packet FROM delivery WHERE outgoing=1 AND status<2 AND packet IS NOT NULL ORDER BY local_id LIMIT 100",null)){while(c.moveToNext())out.add(open(c.getBlob(0)));}return out;}
+ public synchronized List<String> recentReceipts()throws Exception{initialize();List<String> out=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT mid,status FROM delivery WHERE outgoing=0 ORDER BY local_id DESC LIMIT 300",null)){while(c.moveToNext())out.add("ACK2|"+c.getString(0)+"|"+c.getInt(1));}return out;}
+ public synchronized org.json.JSONObject route(String mid)throws Exception{initialize();try(Cursor c=getReadableDatabase().rawQuery("SELECT data FROM routes WHERE mid=?",new String[]{mid})){return c.moveToFirst()?new org.json.JSONObject(open(c.getBlob(0))):null;}}
+ public synchronized void saveRoute(String mid,org.json.JSONObject route)throws Exception{
+  initialize();SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{org.json.JSONObject targets=route.getJSONObject("targets");boolean pending=false;db.delete("route_pending","mid=?",new String[]{mid});Iterator<String> ids=targets.keys();while(ids.hasNext()){String id=ids.next();if(targets.optInt(id)<2){pending=true;ContentValues t=new ContentValues();t.put("recipient",threadKey("recipient:"+id));t.put("mid",mid);db.insertOrThrow("route_pending",null,t);}}if(!pending&&targets.length()>0)route.remove("packet");ContentValues v=new ContentValues();v.put("mid",mid);v.put("origin",threadKey("origin:"+route.getString("origin")));v.put("data",seal(route.toString()));db.insertWithOnConflict("routes",null,v,SQLiteDatabase.CONFLICT_REPLACE);db.setTransactionSuccessful();}finally{db.endTransaction();}
+ }
+ public synchronized List<org.json.JSONObject> pendingRoutes(String recipient)throws Exception{initialize();List<org.json.JSONObject> out=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT r.mid,r.data FROM route_pending p JOIN routes r ON r.mid=p.mid WHERE p.recipient=? LIMIT 60",new String[]{threadKey("recipient:"+recipient)})){while(c.moveToNext()){org.json.JSONObject r=new org.json.JSONObject(open(c.getBlob(1)));r.put("mid",c.getString(0));out.add(r);}}return out;}
+
+ public synchronized List<String> originRoutes(String origin)throws Exception{initialize();List<String> out=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT mid,data FROM routes WHERE origin=? ORDER BY rowid DESC LIMIT 300",new String[]{threadKey("origin:"+origin)})){while(c.moveToNext()){org.json.JSONObject r=new org.json.JSONObject(open(c.getBlob(1)));out.add("STATUS2|"+c.getString(0)+"|"+r.optInt("status",1));}}return out;}
+
  public synchronized List<Entry> conversation(String scope,long before,int limit)throws Exception{
-  initialize();List<Entry> result=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT _id,data FROM messages WHERE thread_key=? AND _id<? ORDER BY _id DESC LIMIT ?",new String[]{threadKey(scope),String.valueOf(before),String.valueOf(Math.min(50,limit))})){while(c.moveToNext()){String content;try{content=hydrate(open(c.getBlob(1)));}catch(Exception ex){content="تعذر قراءة العنصر المحفوظ";}result.add(new Entry(c.getLong(0),content));}}Collections.reverse(result);return result;
+  initialize();List<Entry> result=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT m._id,m.data,d.mid,d.outgoing,d.status FROM messages m LEFT JOIN delivery d ON d.local_id=m._id WHERE m.thread_key=? AND m._id<? ORDER BY m._id DESC LIMIT ?",new String[]{threadKey(scope),String.valueOf(before),String.valueOf(Math.min(50,limit))})){while(c.moveToNext()){String content;try{content=hydrate(open(c.getBlob(1)));}catch(Exception ex){content="تعذر قراءة العنصر المحفوظ";}result.add(new Entry(c.getLong(0),content,c.getString(2),c.getInt(3)!=0,c.getInt(4)));}}Collections.reverse(result);return result;
  }
  public synchronized List<String> conversations()throws Exception{initialize();List<String> list=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT data FROM conversations",null)){while(c.moveToNext())list.add(open(c.getBlob(0)));}return list;}
  public synchronized String summary()throws Exception{initialize();long count=DatabaseUtils.longForQuery(getReadableDatabase(),"SELECT COUNT(*) FROM messages",null);long threads=DatabaseUtils.longForQuery(getReadableDatabase(),"SELECT COUNT(*) FROM conversations",null);return "الإصدار 28 • أرشيف محلي نشط • المحادثات "+threads+" • الرسائل "+count;}
