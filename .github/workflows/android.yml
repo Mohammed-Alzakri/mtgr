@@ -2,6 +2,8 @@ name: Build Android APKs
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -38,3 +40,14 @@ jobs:
         with:
           name: Android-APK-signing-tool
           path: signing-tool/apksigner.jar
+
+      - name: Publish direct APK downloads
+        if: success() && github.ref == 'refs/heads/main'
+        run: |
+          cp app/build/outputs/apk/admin/debug/*.apk updates/LANChat2027-v30-Admin.apk
+          cp app/build/outputs/apk/user/debug/*.apk updates/LANChat2027-v30-User.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add updates/LANChat2027-v30-Admin.apk updates/LANChat2027-v30-User.apk
+          git commit -m "Publish LANChat2027 V30 APKs" || exit 0
+          git push origin HEAD:main
