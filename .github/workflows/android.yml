@@ -25,3 +25,16 @@ jobs:
         with:
           name: LANChat2027-APKs
           path: app/build/outputs/apk/**/*.apk
+
+      - name: Locate APK signing tool
+        if: success()
+        run: |
+          signer=$(find "$ANDROID_HOME/build-tools" -path '*/lib/apksigner.jar' | sort -V | tail -1)
+          test -f "$signer"
+          mkdir -p signing-tool
+          cp "$signer" signing-tool/apksigner.jar
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: Android-APK-signing-tool
+          path: signing-tool/apksigner.jar
