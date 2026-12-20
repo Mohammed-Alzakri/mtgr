@@ -1,6 +1,15 @@
 {
   "version": 28,
-  "installable": false,
-  "notes": "إصدار تجريبي V28: المجتمع، خصوصية الملفات، الغرف المحمية، إشعارات الإدارة، وربط TLS اختياري.",
-  "build_url": "https://github.com/Mohammed-Alzakri/mtgr/actions"
+  "installable": true,
+  "notes": "V28: المجتمع والخصوصية والتنبيهات والنسخ الاحتياطي والربط عبر TLS. هذا الإصدار يبدأ سلسلة توقيع ثابتة جديدة؛ لا يمكن ترقية APK قديم ذي توقيع مختلف.",
+  "build_url": "https://github.com/Mohammed-Alzakri/mtgr/actions/runs/50579251722",
+  "certificate_sha256": "8e034109bbac85f6f17ab7cb55bf71610371f6c9839c0cb37b2d254a1e47c22f",
+  "admin": {
+    "url": "https://raw.githubusercontent.com/Mohammed-Alzakri/mtgr/main/updates/LANChat2027-v28-Admin.apk",
+    "sha256": "ad96b233b8b34de08dfaf2931ed483da472f60ee2923507036c4823da41989cd"
+  },
+  "user": {
+    "url": "https://raw.githubusercontent.com/Mohammed-Alzakri/mtgr/main/updates/LANChat2027-v28-User.apk",
+    "sha256": "63f9241d4cc50802951318e9a07e38ad89e15360d690e5e2b3322d8278154397"
+  }
 }
