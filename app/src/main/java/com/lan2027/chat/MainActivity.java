@@ -64,7 +64,7 @@ public class MainActivity extends Activity {
  final Handler heartbeat=new Handler(Looper.getMainLooper());
  MediaRecorder recorder; File voiceFile; boolean recording=false,hidden=false,busy=false;
  final Map<String,String> presence=new ConcurrentHashMap<>();
- final Runnable pulse=new Runnable(){public void run(){if(!active)return;if(admin)pool.execute(this::broadcastDirectories);else if(output!=null&&socket!=null&&socket.isConnected()&&!socket.isClosed()){raw("LIST");raw("PING|"+batteryLevel());}else if(!connecting)discover();heartbeat.postDelayed(this,10000);}};
+ final Runnable pulse=new Runnable(){public void run(){if(!active)return;if(admin)pool.execute(MainActivity.this::broadcastDirectories);else if(output!=null&&socket!=null&&socket.isConnected()&&!socket.isClosed()){raw("LIST");raw("PING|"+batteryLevel());}else if(!connecting)discover();heartbeat.postDelayed(this,10000);}};
  volatile boolean connecting=false;
  ConnectivityManager connectivity; ConnectivityManager.NetworkCallback networkCallback;
  WifiManager.MulticastLock multicastLock;
