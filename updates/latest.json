@@ -1,0 +1,6 @@
+{
+  "version": 28,
+  "installable": false,
+  "notes": "إصدار تجريبي V28: المجتمع، خصوصية الملفات، الغرف المحمية، إشعارات الإدارة، وربط TLS اختياري.",
+  "build_url": "https://github.com/Mohammed-Alzakri/mtgr/actions"
+}

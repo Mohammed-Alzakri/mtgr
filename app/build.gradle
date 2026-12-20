@@ -2,7 +2,19 @@ plugins { id 'com.android.application' }
 android {
  namespace 'com.lan2027.chat'
  compileSdk 35
- defaultConfig { applicationId 'com.lan2027.chat'; minSdk 26; targetSdk 28; versionCode 27; versionName '2027.27' }
+ defaultConfig { applicationId 'com.lan2027.chat'; minSdk 26; targetSdk 28; versionCode 28; versionName '2027.28' }
+ def releaseKey = System.getenv('LANCHAT_KEYSTORE')
+ if (releaseKey) {
+  signingConfigs {
+   stable {
+    storeFile file(releaseKey)
+    storePassword System.getenv('LANCHAT_STORE_PASSWORD')
+    keyAlias System.getenv('LANCHAT_KEY_ALIAS')
+    keyPassword System.getenv('LANCHAT_KEY_PASSWORD')
+   }
+  }
+  buildTypes { debug { signingConfig signingConfigs.stable }; release { signingConfig signingConfigs.stable } }
+ }
  flavorDimensions 'role'
  productFlavors {
   admin { dimension 'role'; applicationIdSuffix '.admin'; resValue 'string','app_name','LAN Chat Admin' }

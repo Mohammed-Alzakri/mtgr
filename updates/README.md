@@ -1,0 +1,7 @@
+# Version manifest and signing
+
+`latest.json` is checked over HTTPS on startup and periodically while the app process is running. A manifest with `installable: false` links to the build only. For a stable release, publish each APK at an approved direct HTTPS GitHub path and include `admin` and `user` objects with `url` and `sha256`. Set `version` to the actual versionCode and `installable: true` only after validation. Android will ask permission for package installation; do not bypass it.
+
+Use one protected signing key for all releases. Gradle accepts `LANCHAT_KEYSTORE`, `LANCHAT_STORE_PASSWORD`, `LANCHAT_KEY_ALIAS`, `LANCHAT_KEY_PASSWORD` when supplied in a protected environment. Keep the signing key and passwords in GitHub Actions secrets or a private signing machine; never commit them. Existing debug APKs generated on separate runners can have different certificates; a new APK cannot replace them without the original private signing key.
+
+The app checks SHA-256, package name, version and the installed certificate before opening Android's installer. Ordinary in-place updates preserve app-specific data. Uninstalling removes Android's app-private storage. From V28, a user can export an encrypted password-based portable archive (up to 60 MiB of message payload) via the system file picker, keep it outside app-private storage, and restore it to an empty archive. The archive contains chat messages, the profile identity and referenced attachments. It does not export the admin's entire server database or secret configuration.
